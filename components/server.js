@@ -226,6 +226,8 @@ const activateAudioRoomLiveSession = (room, now = new Date()) => {
     room.speakers = [];
     room.audience = [];
     room.activeGamePlayers = [];
+    room.hostAway = false;
+    room.keepOpenUntilHostEnds = false;
   } else if (!room.liveSessionId) {
     room.liveSessionId = createAudioLiveSessionId();
     room.liveStartedAt = room.liveStartedAt || room.createdAt || now;
@@ -256,6 +258,8 @@ const ensurePermanentAudioRoomForUser = async (userId) => {
         isPermanent: true,
         visibility: 'followers',
         isLive: false,
+        hostAway: false,
+        keepOpenUntilHostEnds: false,
         liveSessionId: null,
         liveStartedAt: null,
         liveEndedAt: null,
@@ -285,6 +289,8 @@ const serializePermanentAudioRoom = (room = {}) => {
     isPermanent: true,
     visibility: room.visibility || 'followers',
     isLive: !!room.isLive,
+    hostAway: !!room.hostAway,
+    keepOpenUntilHostEnds: !!room.keepOpenUntilHostEnds,
     liveSessionId: room.liveSessionId || null,
     liveStartedAt: room.liveStartedAt || null,
     liveEndedAt: room.liveEndedAt || room.endedAt || null,
@@ -586,6 +592,7 @@ const markAudioRoomOffline = async ({
   message = 'The voice room is no longer live.',
   expectedLiveSessionId = null,
   notify = true,
+  allowPersistentHold = false,
 } = {}) => {
   const stringRoomId = getStringRoomId(roomId);
   if (!mongoose.Types.ObjectId.isValid(stringRoomId)) return false;
@@ -593,12 +600,15 @@ const markAudioRoomOffline = async ({
   const endedAt = new Date();
   const closeQuery = { _id: stringRoomId, isLive: true };
   if (expectedLiveSessionId) closeQuery.liveSessionId = expectedLiveSessionId;
+  if (!allowPersistentHold) closeQuery.keepOpenUntilHostEnds = { $ne: true };
 
   const room = await AudioRoom.findOneAndUpdate(
     closeQuery,
     {
       $set: {
         isLive: false,
+        hostAway: false,
+        keepOpenUntilHostEnds: false,
         speakers: [],
         audience: [],
         activeGamePlayers: [],
@@ -651,9 +661,13 @@ const closeKeptOpenAudioRoomIfNoAudience = async (roomId, reason = 'empty_audien
   if (!stringRoomId || stringRoomId.startsWith('glix_') || !roomKeepOpenRooms[stringRoomId]) return false;
   if (!mongoose.Types.ObjectId.isValid(stringRoomId)) return false;
 
-  const room = await AudioRoom.findById(stringRoomId).select('hostId isLive liveSessionId speakers audience createdAt');
+  const room = await AudioRoom.findById(stringRoomId).select('hostId isLive hostAway keepOpenUntilHostEnds liveSessionId speakers audience createdAt');
   if (!room || !room.isLive) return false;
   if (expectedLiveSessionId && String(room.liveSessionId || '') !== String(expectedLiveSessionId)) return false;
+  if (room.keepOpenUntilHostEnds) {
+    await cancelAudioRoomGracePeriod(stringRoomId, room.liveSessionId);
+    return false;
+  }
 
   const hostId = room.hostId ? room.hostId.toString() : '';
   const livePresenceUsers = Object.values(roomPresence[stringRoomId] || {})
@@ -715,9 +729,13 @@ const closeKeptOpenAudioRoomIfNoMicOrGame = async (roomId, reason = 'empty_mic_a
   if (!stringRoomId || stringRoomId.startsWith('glix_') || !roomKeepOpenRooms[stringRoomId]) return false;
   if (!mongoose.Types.ObjectId.isValid(stringRoomId)) return false;
 
-  const room = await AudioRoom.findById(stringRoomId).select('hostId isLive liveSessionId liveStartedAt speakers audience createdAt');
+  const room = await AudioRoom.findById(stringRoomId).select('hostId isLive hostAway keepOpenUntilHostEnds liveSessionId liveStartedAt speakers audience createdAt');
   if (!room || !room.isLive) return false;
   if (expectedLiveSessionId && String(room.liveSessionId || '') !== String(expectedLiveSessionId)) return false;
+  if (room.keepOpenUntilHostEnds) {
+    await cancelAudioRoomGracePeriod(stringRoomId, room.liveSessionId);
+    return false;
+  }
 
   const hostId = room.hostId ? room.hostId.toString() : '';
   const dbSpeakers = Array.isArray(room.speakers)
@@ -769,11 +787,22 @@ const scheduleKeptOpenAudioRoomMicGameCheck = (roomId, reason = 'empty_mic_and_g
   return true;
 };
 
-const scheduleKeptOpenAudioRoomCloseCheck = (roomId, reason = 'empty_room', expectedLiveSessionId = null, delayMs = KEPT_OPEN_EMPTY_AUDIENCE_GRACE_MS) => (
-  roomKeepOpenRooms[getStringRoomId(roomId)]?.closeWhen === 'no_mic_or_game'
+const scheduleKeptOpenAudioRoomCloseCheck = (roomId, reason = 'empty_room', expectedLiveSessionId = null, delayMs = KEPT_OPEN_EMPTY_AUDIENCE_GRACE_MS) => {
+  const stringRoomId = getStringRoomId(roomId);
+  const keepOpenState = roomKeepOpenRooms[stringRoomId];
+  if (keepOpenState?.keepOpenUntilHostEnds) {
+    clearRoomEmptyAudienceTimer(stringRoomId);
+    AudioRoom.updateOne(
+      { _id: stringRoomId, isLive: true, keepOpenUntilHostEnds: true },
+      { $set: { gracePeriodEndsAt: null } }
+    ).catch(error => console.log('Unable to clear persistent room grace period:', error));
+    return false;
+  }
+
+  return keepOpenState?.closeWhen === 'no_mic_or_game'
     ? scheduleKeptOpenAudioRoomMicGameCheck(roomId, reason, expectedLiveSessionId, delayMs)
-    : scheduleKeptOpenAudioRoomEmptyCheck(roomId, reason, expectedLiveSessionId, delayMs)
-);
+    : scheduleKeptOpenAudioRoomEmptyCheck(roomId, reason, expectedLiveSessionId, delayMs);
+};
 
 const LIVE_ROOM_STALE_MS = 5 * 60 * 1000;
 
@@ -1038,9 +1067,13 @@ const closeStaleLiveRooms = async () => {
       { lastHeartbeatAt: { $exists: false }, createdAt: { $lt: cutoff } }
     ]
   };
+  const staleAudioFilter = {
+    ...staleFilter,
+    keepOpenUntilHostEnds: { $ne: true },
+  };
 
   const [staleAudioRooms, staleVideoRooms] = await Promise.all([
-    AudioRoom.find(staleFilter).select('_id hostId liveSessionId liveStartedAt createdAt').lean(),
+    AudioRoom.find(staleAudioFilter).select('_id hostId liveSessionId liveStartedAt createdAt').lean(),
     Room.find(staleFilter).select('_id channelName hostId createdAt').lean()
   ]);
 
@@ -1068,11 +1101,30 @@ const closeStaleLiveRooms = async () => {
 const recoverAudioRoomGracePeriods = async () => {
   const rooms = await AudioRoom.find({
     isLive: true
-  }).select('_id hostId speakers activeGamePlayers liveSessionId gracePeriodEndsAt').lean();
+  }).select('_id hostId hostAway keepOpenUntilHostEnds speakers activeGamePlayers liveSessionId gracePeriodEndsAt').lean();
 
   for (const room of rooms) {
     const stringRoomId = room._id.toString();
     const hostId = room.hostId?.toString?.() || String(room.hostId || '');
+    if (room.keepOpenUntilHostEnds) {
+      roomKeepOpenRooms[stringRoomId] = {
+        userId: hostId,
+        controllerUserId: null,
+        controllerUid: null,
+        roomMode: 'audio',
+        closeWhen: 'manual_host_end',
+        keepOpenUntilHostEnds: true,
+        liveSessionId: room.liveSessionId || null,
+        hostAway: !!room.hostAway,
+        updatedAt: Date.now(),
+      };
+      clearRoomEmptyAudienceTimer(stringRoomId);
+      await AudioRoom.updateOne(
+        { _id: stringRoomId, isLive: true, keepOpenUntilHostEnds: true },
+        { $set: { gracePeriodEndsAt: null } }
+      );
+      continue;
+    }
     const hostIsOnMic = (room.speakers || []).some(
       speaker => String(speaker?.userId || '') === hostId
     );
@@ -2084,6 +2136,8 @@ const processAudioRoomHostExit = async ({ roomId, requesterId, socketId = null }
   } : null;
 
   room.isLive = true;
+  room.hostAway = true;
+  room.keepOpenUntilHostEnds = true;
   room.speakers = remainingSpeakers;
   room.audience = remainingAudience;
   room.lastHeartbeatAt = new Date();
@@ -2098,6 +2152,7 @@ const processAudioRoomHostExit = async ({ roomId, requesterId, socketId = null }
     controllerUid,
     roomMode: 'audio',
     closeWhen: 'no_mic_or_game',
+    keepOpenUntilHostEnds: true,
     liveSessionId: room.liveSessionId || null,
     updatedAt: Date.now(),
   };
@@ -2129,18 +2184,14 @@ const processAudioRoomHostExit = async ({ roomId, requesterId, socketId = null }
   await syncAudioRoomPermissions(stringRoomId);
   await emitRoomSlotsSnapshot(stringRoomId);
   await emitRoomStats(stringRoomId);
-  if (!remainingSpeakers.length && !hasGamePlayers) {
-    scheduleKeptOpenAudioRoomCloseCheck(stringRoomId, 'host_exit_ack', room.liveSessionId || null);
-  } else {
-    await cancelAudioRoomGracePeriod(stringRoomId, room.liveSessionId || null);
-  }
+  await cancelAudioRoomGracePeriod(stringRoomId, room.liveSessionId || null);
 
   return {
     success: true,
     keptOpen: true,
     hasMicUsers: remainingSpeakers.length > 0,
     hasGamePlayers,
-    closingAfterGrace: !remainingSpeakers.length && !hasGamePlayers,
+    closingAfterGrace: false,
     liveSessionId: room.liveSessionId || null,
     controller,
   };
@@ -2355,6 +2406,12 @@ io.on('connection', (socket) => {
       }
 
       const isJoiningRoomHost = joinedRoomHostId && String(joinedRoomHostId) === String(userId || '');
+      if (!isVideoRoom && isJoiningRoomHost) {
+        await AudioRoom.updateOne(
+          { _id: stringRoomId, isLive: true },
+          { $set: { hostAway: false, gracePeriodEndsAt: null } }
+        );
+      }
       if (hadReconnectTimer && isJoiningRoomHost) {
         io.to(stringRoomId).emit('host_reconnected', {
           userId,
@@ -2858,6 +2915,7 @@ io.on('connection', (socket) => {
 
     let audioRoomState = null;
     let hasAudioMicOrGameActivity = false;
+    let keepOpenUntilHostEnds = false;
     if (!isVideoRoom && mongoose.Types.ObjectId.isValid(stringRoomId)) {
       audioRoomState = await AudioRoom.findById(stringRoomId);
       if (!audioRoomState || !audioRoomState.isLive) return;
@@ -2877,12 +2935,18 @@ io.on('connection', (socket) => {
         audioRoomState.audience = (audioRoomState.audience || [])
           .filter(userId => String(userId || '') !== String(requesterId));
       }
+      audioRoomState.hostAway = true;
+      if (actorAccess.permissions.isOwner) audioRoomState.keepOpenUntilHostEnds = true;
+      audioRoomState.isLive = true;
       audioRoomState.gracePeriodEndsAt = null;
       await audioRoomState.save();
 
-      const hasMicUsers = (audioRoomState.speakers || []).some(speaker => speaker?.userId);
-      const hasGamePlayers = await hasFreshAudioRoomGamePlayers(stringRoomId);
-      hasAudioMicOrGameActivity = hasMicUsers || hasGamePlayers;
+      keepOpenUntilHostEnds = !!audioRoomState.keepOpenUntilHostEnds;
+      if (!keepOpenUntilHostEnds) {
+        const hasMicUsers = (audioRoomState.speakers || []).some(speaker => speaker?.userId);
+        const hasGamePlayers = await hasFreshAudioRoomGamePlayers(stringRoomId);
+        hasAudioMicOrGameActivity = hasMicUsers || hasGamePlayers;
+      }
     }
 
     // Host seat sent from frontend.
@@ -2917,7 +2981,12 @@ io.on('connection', (socket) => {
       closeWhen:
         isVideoRoom
           ? undefined
-          : 'no_mic_or_game',
+          : keepOpenUntilHostEnds
+            ? 'manual_host_end'
+            : 'no_mic_or_game',
+
+      keepOpenUntilHostEnds:
+        keepOpenUntilHostEnds,
 
       liveSessionId:
         audioRoomState?.liveSessionId || null,
@@ -3134,7 +3203,7 @@ io.on('connection', (socket) => {
 
     if (!isVideoRoom && audioRoomState) {
       await syncAudioRoomPermissions(stringRoomId);
-      if (hasAudioMicOrGameActivity) {
+      if (keepOpenUntilHostEnds || hasAudioMicOrGameActivity) {
         await cancelAudioRoomGracePeriod(stringRoomId, audioRoomState.liveSessionId || null);
       } else {
         scheduleKeptOpenAudioRoomCloseCheck(
@@ -5718,6 +5787,7 @@ app.post('/create', async (req, res) => {
 
     const now = new Date();
     const startedNewSession = activateAudioRoomLiveSession(permanentRoom, now);
+    permanentRoom.hostAway = false;
     const requestedTitle = String(title || '').trim();
     if (requestedTitle) permanentRoom.title = requestedTitle.slice(0, 40);
 
@@ -5848,6 +5918,7 @@ app.post('/join', async (req, res) => {
 
       const startedNewSession = activateAudioRoomLiveSession(roomObj);
       startedNewAudioSession = startedNewSession;
+      if (isRoomOwner) roomObj.hostAway = false;
       if (startedNewSession) {
         clearRoomEmptyAudienceTimer(stringRoomId);
         clearAudioRoomDisconnectTimers(stringRoomId);
@@ -6257,6 +6328,7 @@ app.post('/rooms/end', async (req, res) => {
       reason: 'host_ended_live_session',
       expectedLiveSessionId: room.liveSessionId || null,
       message: 'The live audio room has been closed by the host.',
+      allowPersistentHold: true,
     });
 
     return res.status(200).json({ success: true, message: "Room closed cleanly." });
@@ -6519,7 +6591,10 @@ app.get('/live-rooms', async (req, res) => {
     const [audioRooms, videoRooms] = await Promise.all([
       AudioRoom.find({
         isLive: true,
-        lastHeartbeatAt: { $gte: freshCutoff }
+        $or: [
+          { keepOpenUntilHostEnds: true },
+          { lastHeartbeatAt: { $gte: freshCutoff } }
+        ]
       }).populate('hostId', 'name profilePic username glixId').sort({ createdAt: -1 }).lean(),
       Room.find({
         isLive: true,
@@ -6617,7 +6692,10 @@ app.get('/rooms', async (req, res) => {
     await closeStaleLiveRooms();
     const liveRooms = await AudioRoom.find({
       isLive: true,
-      lastHeartbeatAt: { $gte: getLiveRoomFreshCutoff() }
+      $or: [
+        { keepOpenUntilHostEnds: true },
+        { lastHeartbeatAt: { $gte: getLiveRoomFreshCutoff() } }
+      ]
     }).populate('hostId', 'name profilePic username').sort({ createdAt: -1 });
     const formattedRooms = liveRooms.map(room => ({
       id: room._id,
