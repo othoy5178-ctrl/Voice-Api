@@ -69,6 +69,8 @@ const io = new Server(server, {
 
 // Real-time globally synchronized active tracking matrix map (userId -> socket.id)
 const activeUsers = {};
+const activeRoomByUser = {};
+const userRoomTransitionLocks = new Map();
 
 const roomPresence = {};
 const roomControllers = {};
@@ -2289,6 +2291,277 @@ const getAuthenticatedSocketActor = async (socket, claimedUserId = '') => {
   return actorId;
 };
 
+const withUserRoomTransitionLock = async (userId, task) => {
+  const userKey = String(userId || '').trim();
+  const previous = userRoomTransitionLocks.get(userKey) || Promise.resolve();
+  const current = previous.catch(() => {}).then(task);
+  userRoomTransitionLocks.set(userKey, current);
+
+  try {
+    return await current;
+  } finally {
+    if (userRoomTransitionLocks.get(userKey) === current) {
+      userRoomTransitionLocks.delete(userKey);
+    }
+  }
+};
+
+const clearUserGamePresenceFromRoomMemory = (roomId, userId) => {
+  const stringRoomId = getStringRoomId(roomId);
+  const userKey = String(userId || '');
+  if (!roomGamePlayers[stringRoomId]?.[userKey]) return;
+
+  delete roomGamePlayers[stringRoomId][userKey];
+  if (!Object.keys(roomGamePlayers[stringRoomId]).length) {
+    delete roomGamePlayers[stringRoomId];
+  }
+};
+
+const cleanupUserFromPreviousRooms = async ({ userId, nextRoomId, socket }) => {
+  const userKey = String(userId || '').trim();
+  const targetRoomId = getStringRoomId(nextRoomId);
+  if (!mongoose.Types.ObjectId.isValid(userKey) || !targetRoomId) return;
+
+  const previousRoomIds = new Set();
+  const trackedRoomId = getStringRoomId(activeRoomByUser[userKey]?.roomId);
+  if (trackedRoomId && trackedRoomId !== targetRoomId) previousRoomIds.add(trackedRoomId);
+
+  Object.entries(roomPresence).forEach(([roomId, members]) => {
+    if (roomId !== targetRoomId && members?.[userKey]) previousRoomIds.add(roomId);
+  });
+
+  const connectedUserSockets = await io.in(getUserSocketRoom(userKey)).fetchSockets();
+  connectedUserSockets.forEach(connectedSocket => {
+    const connectedRoomId = getStringRoomId(connectedSocket.roomId);
+    if (connectedRoomId && connectedRoomId !== targetRoomId) previousRoomIds.add(connectedRoomId);
+  });
+
+  const audioRoomFilter = {
+    isLive: true,
+    $or: [
+      { 'speakers.userId': userKey },
+      { audience: userKey },
+      { 'activeGamePlayers.userId': userKey },
+    ],
+  };
+  if (mongoose.Types.ObjectId.isValid(targetRoomId)) {
+    audioRoomFilter._id = { $ne: targetRoomId };
+  }
+
+  const [audioRooms, videoRooms] = await Promise.all([
+    AudioRoom.find(audioRoomFilter)
+      .select('_id hostId speakers liveSessionId')
+      .lean(),
+    Room.find({
+      isLive: true,
+      channelName: { $ne: targetRoomId },
+      $or: [
+        { 'slots.userId': userKey },
+        { 'activeGamePlayers.userId': userKey },
+      ],
+    }).select('channelName hostId slots activeGamePlayers'),
+  ]);
+
+  audioRooms.forEach(room => previousRoomIds.add(String(room._id)));
+  videoRooms.forEach(room => {
+    if (room.channelName) previousRoomIds.add(String(room.channelName));
+  });
+
+  for (const room of audioRooms) {
+    const previousRoomId = String(room._id);
+    const isPreviousRoomOwner = String(room.hostId || '') === userKey;
+    const removedSlotIndexes = (room.speakers || [])
+      .filter(speaker => String(speaker?.userId || '') === userKey)
+      .map(speaker => Number(speaker?.slotIndex))
+      .filter(Number.isInteger);
+
+    if (isPreviousRoomOwner) {
+      await processAudioRoomHostExit({
+        roomId: previousRoomId,
+        requesterId: userKey,
+      });
+      await AudioRoom.updateOne(
+        { _id: previousRoomId },
+        { $pull: { activeGamePlayers: { userId: userKey } } }
+      );
+    } else {
+      await AudioRoom.updateOne(
+        { _id: previousRoomId },
+        {
+          $pull: {
+            speakers: { userId: userKey },
+            audience: userKey,
+            activeGamePlayers: { userId: userKey },
+          },
+          $set: { lastHeartbeatAt: new Date() },
+        }
+      );
+
+      const currentController = roomControllers[previousRoomId] || null;
+      if (currentController?.userId && String(currentController.userId) === userKey) {
+        const nextControllerSpeaker = (room.speakers || [])
+          .filter(speaker => speaker?.userId && String(speaker.userId) !== userKey)
+          .pop() || null;
+
+        if (nextControllerSpeaker) {
+          roomControllers[previousRoomId] = {
+            userId: String(nextControllerSpeaker.userId),
+            uid: nextControllerSpeaker.numericUid ?? null,
+            targetSlotIndex: nextControllerSpeaker.slotIndex,
+          };
+        } else {
+          delete roomControllers[previousRoomId];
+        }
+
+        if (roomKeepOpenRooms[previousRoomId]) {
+          roomKeepOpenRooms[previousRoomId].controllerUserId = roomControllers[previousRoomId]?.userId || null;
+          roomKeepOpenRooms[previousRoomId].controllerUid = roomControllers[previousRoomId]?.uid ?? null;
+          roomKeepOpenRooms[previousRoomId].updatedAt = Date.now();
+        }
+
+        io.to(previousRoomId).emit('room_controller_changed', {
+          roomId: previousRoomId,
+          controller: roomControllers[previousRoomId] || null,
+          transferToUserId: roomControllers[previousRoomId]?.userId || null,
+          transferToUid: roomControllers[previousRoomId]?.uid ?? null,
+          message: roomControllers[previousRoomId]
+            ? 'Temporary room control moved to another mic user.'
+            : 'Temporary room control was released.',
+        });
+        await syncAudioRoomPermissions(previousRoomId);
+      }
+
+      removedSlotIndexes.forEach(slotIndex => {
+        io.to(previousRoomId).emit('slot_state_changed', {
+          slotIndex,
+          user: {
+            uid: null,
+            userId: null,
+            username: '',
+            avatar: null,
+            frameUrl: null,
+            isMuted: false,
+          },
+        });
+      });
+      if (removedSlotIndexes.length) await emitRoomSlotsSnapshot(previousRoomId);
+      if (roomKeepOpenRooms[previousRoomId]) {
+        scheduleKeptOpenAudioRoomCloseCheck(previousRoomId, 'user_switched_room', room.liveSessionId || null);
+      }
+      await emitRoomStats(previousRoomId);
+    }
+
+    clearRoomDisconnectTimer(previousRoomId, userKey);
+    clearUserGamePresenceFromRoomMemory(previousRoomId, userKey);
+    removeRoomPresence({ roomId: previousRoomId, userId: userKey });
+  }
+
+  for (const room of videoRooms) {
+    const previousRoomId = String(room.channelName || '');
+    if (!previousRoomId) continue;
+
+    const removedSlotIndexes = [];
+    (room.slots || []).forEach((slot, index) => {
+      if (String(slot?.userId || '') !== userKey) return;
+      const slotIndex = Number.isInteger(Number(slot.id)) ? Number(slot.id) - 1 : index;
+      removedSlotIndexes.push(slotIndex);
+      slot.userId = null;
+      slot.uid = null;
+      slot.username = slotIndex === 0 ? 'Main Host' : `Co-Host ${slotIndex + 1}`;
+      slot.avatar = null;
+      slot.frameUrl = null;
+      slot.isMuted = false;
+      slot.cameraOn = false;
+    });
+    room.activeGamePlayers = (room.activeGamePlayers || [])
+      .filter(player => String(player?.userId || '') !== userKey);
+    if (removedSlotIndexes.length || room.isModified('activeGamePlayers')) await room.save();
+
+    const currentController = roomControllers[previousRoomId] || null;
+    if (currentController?.userId && String(currentController.userId) === userKey) {
+      delete roomControllers[previousRoomId];
+      io.to(previousRoomId).emit('room_controller_changed', {
+        roomId: previousRoomId,
+        controller: null,
+        transferToUserId: null,
+        transferToUid: null,
+        message: 'Temporary room control was released.',
+      });
+    }
+
+    removedSlotIndexes.forEach(slotIndex => {
+      io.to(previousRoomId).emit('slot_state_changed', {
+        slotIndex,
+        user: {
+          uid: null,
+          userId: null,
+          username: slotIndex === 0 ? 'Main Host' : `Co-Host ${slotIndex + 1}`,
+          avatar: null,
+          frameUrl: null,
+          isMuted: false,
+          cameraOn: false,
+        },
+      });
+    });
+    if (removedSlotIndexes.length) await emitRoomSlotsSnapshot(previousRoomId);
+    clearRoomDisconnectTimer(previousRoomId, userKey);
+    clearUserGamePresenceFromRoomMemory(previousRoomId, userKey);
+    removeRoomPresence({ roomId: previousRoomId, userId: userKey });
+    await emitRoomStats(previousRoomId);
+  }
+
+  for (const previousRoomId of previousRoomIds) {
+    if (!previousRoomId || previousRoomId === targetRoomId) continue;
+    removeRoomPresence({ roomId: previousRoomId, userId: userKey });
+    clearRoomDisconnectTimer(previousRoomId, userKey);
+    clearUserGamePresenceFromRoomMemory(previousRoomId, userKey);
+    connectedUserSockets.forEach(connectedSocket => {
+      connectedSocket.leave(previousRoomId);
+      if (getStringRoomId(connectedSocket.roomId) === previousRoomId) {
+        connectedSocket.roomId = null;
+      }
+    });
+    await emitRoomStats(previousRoomId);
+  }
+
+  if (socket && getStringRoomId(socket.roomId) !== targetRoomId) {
+    socket.roomId = null;
+  }
+};
+
+const switchAuthenticatedSocketRoom = async ({ socket, roomId, userId, name, profilePic, role }) => (
+  withUserRoomTransitionLock(userId, async () => {
+    const stringRoomId = getStringRoomId(roomId);
+    const userKey = String(userId || '');
+    await cleanupUserFromPreviousRooms({ userId: userKey, nextRoomId: stringRoomId, socket });
+
+    socket.join(stringRoomId);
+    socket.roomId = stringRoomId;
+    joinUserSocketRoom(socket, userKey);
+    socket.userName = name;
+
+    const hadReconnectTimer = clearRoomDisconnectTimer(stringRoomId, userKey);
+    const hadExistingRoomPresence = !!roomPresence[stringRoomId]?.[userKey];
+
+    await upsertRoomPresence({
+      roomId: stringRoomId,
+      userId: userKey,
+      socketId: socket.id,
+      name,
+      profilePic,
+      role,
+    });
+
+    activeRoomByUser[userKey] = {
+      roomId: stringRoomId,
+      socketId: socket.id,
+      updatedAt: Date.now(),
+    };
+
+    return { hadReconnectTimer, hadExistingRoomPresence };
+  })
+);
+
 const emitWalletUpdated = (userId, wallet = {}) => {
   const cleanUserId = String(userId || '').trim();
   if (!cleanUserId) return;
@@ -2378,20 +2651,13 @@ io.on('connection', (socket) => {
         }
       }
 
-      socket.join(stringRoomId);
-      socket.roomId = stringRoomId;
-      joinUserSocketRoom(socket, userId);
-      socket.userName = finalJoinName;
-      const hadReconnectTimer = clearRoomDisconnectTimer(stringRoomId, userId);
-      const hadExistingRoomPresence = !!roomPresence[stringRoomId]?.[userId?.toString?.() || String(userId || '')];
-
-      await upsertRoomPresence({
+      const { hadReconnectTimer, hadExistingRoomPresence } = await switchAuthenticatedSocketRoom({
+        socket,
         roomId: stringRoomId,
         userId,
-        socketId: socket.id,
         name: finalJoinName,
         profilePic: finalJoinProfilePic,
-        role: stringRoomId.startsWith('glix_') ? 'video' : 'audience'
+        role: isVideoRoom ? 'video' : 'audience',
       });
 
       // Map connection instance to verify host mappings directly on requests.
@@ -4507,6 +4773,8 @@ io.on('connection', (socket) => {
     try {
       const stringRoomId = roomId ? roomId.toString() : '';
       if (!stringRoomId || !userId) return;
+      const trackedRoomId = getStringRoomId(activeRoomByUser[String(userId)]?.roomId);
+      if (trackedRoomId && trackedRoomId !== stringRoomId) return;
 
       const now = new Date();
       const videoFilter = getVideoRoomFilter(stringRoomId);
@@ -4579,6 +4847,8 @@ io.on('connection', (socket) => {
   socket.on('room_app_background', ({ roomId, userId, roomMode }) => {
     const stringRoomId = roomId ? roomId.toString() : '';
     if (!stringRoomId || !userId) return;
+    const trackedRoomId = getStringRoomId(activeRoomByUser[String(userId)]?.roomId);
+    if (trackedRoomId && trackedRoomId !== stringRoomId) return;
 
     socket.roomId = stringRoomId;
     socket.userId = userId;
@@ -4592,6 +4862,8 @@ io.on('connection', (socket) => {
   socket.on('room_app_foreground', async ({ roomId, userId, roomMode }) => {
     const stringRoomId = roomId ? roomId.toString() : '';
     if (!stringRoomId || !userId) return;
+    const trackedRoomId = getStringRoomId(activeRoomByUser[String(userId)]?.roomId);
+    if (trackedRoomId && trackedRoomId !== stringRoomId) return;
 
     socket.roomId = stringRoomId;
     socket.userId = userId;
@@ -4630,6 +4902,9 @@ io.on('connection', (socket) => {
         const activeUserKey = socket.userId.toString();
         if (activeUsers[activeUserKey] === socket.id) {
           delete activeUsers[activeUserKey];
+        }
+        if (activeRoomByUser[activeUserKey]?.socketId === socket.id) {
+          delete activeRoomByUser[activeUserKey];
         }
       } else {
         // Find key by value (the socket.id) to clean up if we didn't store userId on socket object
