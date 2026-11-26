@@ -2306,6 +2306,16 @@ const withUserRoomTransitionLock = async (userId, task) => {
   }
 };
 
+const isSupersededRoomJoinSocket = (socket, userId) => {
+  if (!socket?.roomJoinSupersededAt) return false;
+
+  const userKey = String(userId || '').trim();
+  const activeSocketId = activeRoomByUser[userKey]?.socketId;
+  if (!activeSocketId || activeSocketId === socket.id) return false;
+
+  return !!io.sockets.sockets.get(activeSocketId)?.connected;
+};
+
 const clearUserGamePresenceFromRoomMemory = (roomId, userId) => {
   const stringRoomId = getStringRoomId(roomId);
   const userKey = String(userId || '');
@@ -2332,6 +2342,10 @@ const cleanupUserFromPreviousRooms = async ({ userId, nextRoomId, socket }) => {
 
   const connectedUserSockets = await io.in(getUserSocketRoom(userKey)).fetchSockets();
   connectedUserSockets.forEach(connectedSocket => {
+    if (socket && connectedSocket.id !== socket.id) {
+      connectedSocket.roomJoinSupersededAt = Date.now();
+      connectedSocket.roomJoinSupersededBySocketId = socket.id;
+    }
     const connectedRoomId = getStringRoomId(connectedSocket.roomId);
     if (connectedRoomId && connectedRoomId !== targetRoomId) previousRoomIds.add(connectedRoomId);
   });
@@ -2533,6 +2547,14 @@ const switchAuthenticatedSocketRoom = async ({ socket, roomId, userId, name, pro
   withUserRoomTransitionLock(userId, async () => {
     const stringRoomId = getStringRoomId(roomId);
     const userKey = String(userId || '');
+    if (isSupersededRoomJoinSocket(socket, userKey)) {
+      return {
+        superseded: true,
+        hadReconnectTimer: false,
+        hadExistingRoomPresence: false,
+      };
+    }
+
     await cleanupUserFromPreviousRooms({ userId: userKey, nextRoomId: stringRoomId, socket });
 
     socket.join(stringRoomId);
@@ -2557,6 +2579,9 @@ const switchAuthenticatedSocketRoom = async ({ socket, roomId, userId, name, pro
       socketId: socket.id,
       updatedAt: Date.now(),
     };
+
+    delete socket.roomJoinSupersededAt;
+    delete socket.roomJoinSupersededBySocketId;
 
     return { hadReconnectTimer, hadExistingRoomPresence };
   })
@@ -2651,7 +2676,7 @@ io.on('connection', (socket) => {
         }
       }
 
-      const { hadReconnectTimer, hadExistingRoomPresence } = await switchAuthenticatedSocketRoom({
+      const roomSwitch = await switchAuthenticatedSocketRoom({
         socket,
         roomId: stringRoomId,
         userId,
@@ -2659,6 +2684,18 @@ io.on('connection', (socket) => {
         profilePic: finalJoinProfilePic,
         role: isVideoRoom ? 'video' : 'audience',
       });
+      if (roomSwitch?.superseded) {
+        if (typeof ack === 'function') {
+          ack({
+            success: false,
+            superseded: true,
+            message: 'A newer room session is already active.',
+          });
+        }
+        return;
+      }
+
+      const { hadReconnectTimer, hadExistingRoomPresence } = roomSwitch;
 
       // Map connection instance to verify host mappings directly on requests.
 
