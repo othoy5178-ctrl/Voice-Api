@@ -19,6 +19,8 @@ const RoomSchema = new mongoose.Schema({
   hostId: { type: String, required: true },
   title: { type: String, default: 'Glix Live Audio Room' },
   isLive: { type: Boolean, default: true },
+  isPinned: { type: Boolean, default: false, index: true },
+  pinnedAt: { type: Date, default: null },
   lastHeartbeatAt: { type: Date, default: Date.now },
   endedAt: { type: Date, default: null },
   createdAt: { type: Date, default: Date.now },

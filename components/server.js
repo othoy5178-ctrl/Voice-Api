@@ -807,8 +807,23 @@ const scheduleKeptOpenAudioRoomCloseCheck = (roomId, reason = 'empty_room', expe
 };
 
 const LIVE_ROOM_STALE_MS = 5 * 60 * 1000;
+const FIXED_TOP_ROOM_GLIX_ID = String(process.env.FIXED_TOP_ROOM_GLIX_ID || '6835329').trim();
 
 const getLiveRoomFreshCutoff = () => new Date(Date.now() - LIVE_ROOM_STALE_MS);
+
+const compareLiveRoomOrder = (a, b) => {
+  const fixedTopDifference = Number(b?.isFixedTop === true) - Number(a?.isFixedTop === true);
+  if (fixedTopDifference) return fixedTopDifference;
+
+  const pinDifference = Number(b?.isPinned === true) - Number(a?.isPinned === true);
+  if (pinDifference) return pinDifference;
+  if (a?.isPinned && b?.isPinned) {
+    const pinnedAtDifference = new Date(b.pinnedAt || 0) - new Date(a.pinnedAt || 0);
+    if (pinnedAtDifference) return pinnedAtDifference;
+  }
+
+  return new Date(b?.createdAt || 0) - new Date(a?.createdAt || 0);
+};
 
 const getVideoRoomFilter = (roomId) => {
   const stringRoomId = roomId ? roomId.toString() : '';
@@ -6665,6 +6680,8 @@ const resolveRoomForDeepLink = async (roomId) => {
         roomMode: 'video',
         routeName: 'VideoRoom',
         isLive: !!videoRoom.isLive,
+        isPinned: videoRoom.isPinned === true,
+        pinnedAt: videoRoom.pinnedAt || null,
         title: videoRoom.title || 'Glix Video Live',
         hostId: videoRoom.hostId?.toString?.() || String(videoRoom.hostId || ''),
         createdAt: videoRoom.createdAt,
@@ -6675,7 +6692,7 @@ const resolveRoomForDeepLink = async (roomId) => {
 
   if (!mongoose.Types.ObjectId.isValid(stringRoomId)) return null;
 
-  const audioRoom = await AudioRoom.findById(stringRoomId).select('_id hostId title isLive createdAt lastHeartbeatAt').lean();
+  const audioRoom = await AudioRoom.findById(stringRoomId).select('_id hostId title isLive isPinned pinnedAt createdAt lastHeartbeatAt').lean();
   if (!audioRoom) return null;
 
   return {
@@ -6686,6 +6703,8 @@ const resolveRoomForDeepLink = async (roomId) => {
     roomMode: 'audio',
     routeName: 'VoiceRoom',
     isLive: !!audioRoom.isLive,
+    isPinned: audioRoom.isPinned === true,
+    pinnedAt: audioRoom.pinnedAt || null,
     title: audioRoom.title || 'Live Audio Room',
     hostId: audioRoom.hostId?.toString?.() || String(audioRoom.hostId || ''),
     createdAt: audioRoom.createdAt,
@@ -6941,6 +6960,9 @@ app.get('/live-rooms', async (req, res) => {
       isPermanent: !!room.isPermanent,
       visibility: room.visibility || 'public',
       isLive: !!room.isLive,
+      isFixedTop: String(room.hostId?.glixId || '') === FIXED_TOP_ROOM_GLIX_ID,
+      isPinned: room.isPinned === true,
+      pinnedAt: room.pinnedAt || null,
       liveSessionId: room.liveSessionId || null,
       liveStartedAt: room.liveStartedAt || null,
       speakerCount: Array.isArray(room.speakers) ? room.speakers.length : 0,
@@ -6963,6 +6985,9 @@ app.get('/live-rooms', async (req, res) => {
         channelName: room.channelName,
         roomMode: 'video',
         title: room.title || 'Glix Live Room',
+        isFixedTop: String(host?.glixId || '') === FIXED_TOP_ROOM_GLIX_ID,
+        isPinned: room.isPinned === true,
+        pinnedAt: room.pinnedAt || null,
         hasPassword: !!room.roomPassword,
         coverUrl: room.coverUrl || '',
         roomTag: room.roomTag || '',
@@ -6979,7 +7004,7 @@ app.get('/live-rooms', async (req, res) => {
     });
 
     const rooms = [...formattedAudioRooms, ...formattedVideoRooms]
-      .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+      .sort(compareLiveRoomOrder);
 
     return res.status(200).json({ success: true, rooms });
   } catch (error) {
@@ -6992,8 +7017,18 @@ app.get('/video-rooms', async (req, res) => {
     const liveRooms = await Room.find({
       isLive: true,
       lastHeartbeatAt: { $gte: getLiveRoomFreshCutoff() }
-    }).sort({ createdAt: -1 });
-    return res.status(200).json({ success: true, rooms: liveRooms });
+    }).sort({ isPinned: -1, pinnedAt: -1, createdAt: -1 }).lean();
+    const fixedTopHost = FIXED_TOP_ROOM_GLIX_ID
+      ? await User.findOne({ glixId: FIXED_TOP_ROOM_GLIX_ID }).select('_id').lean()
+      : null;
+    const fixedTopHostId = fixedTopHost?._id?.toString?.() || '';
+    const rooms = liveRooms
+      .map(room => ({
+        ...room,
+        isFixedTop: !!fixedTopHostId && String(room.hostId || '') === fixedTopHostId,
+      }))
+      .sort(compareLiveRoomOrder);
+    return res.status(200).json({ success: true, rooms });
   } catch (error) {
     return res.status(500).json({ error: error.message });
   }
@@ -7008,7 +7043,7 @@ app.get('/rooms', async (req, res) => {
         { keepOpenUntilHostEnds: true },
         { lastHeartbeatAt: { $gte: getLiveRoomFreshCutoff() } }
       ]
-    }).populate('hostId', 'name profilePic username').sort({ createdAt: -1 });
+    }).populate('hostId', 'name profilePic username glixId').sort({ isPinned: -1, pinnedAt: -1, createdAt: -1 });
     const formattedRooms = liveRooms.map(room => ({
       id: room._id,
       _id: room._id,
@@ -7021,12 +7056,15 @@ app.get('/rooms', async (req, res) => {
       host: room.hostId,
       hostId: room.hostId?._id || room.hostId,
       isLive: !!room.isLive,
+      isFixedTop: String(room.hostId?.glixId || '') === FIXED_TOP_ROOM_GLIX_ID,
+      isPinned: room.isPinned === true,
+      pinnedAt: room.pinnedAt || null,
       liveSessionId: room.liveSessionId || null,
       speakerCount: room.speakers.length,
       audienceCount: room.audience.length,
       createdAt: room.createdAt
     }));
-    return res.status(200).json({ success: true, rooms: formattedRooms });
+    return res.status(200).json({ success: true, rooms: formattedRooms.sort(compareLiveRoomOrder) });
   } catch (error) {
     return res.status(500).json({ error: error.message });
   }
@@ -8847,6 +8885,32 @@ app.get('/admin/rooms/resolve/:roomId', requireOfficial, async (req, res) => {
   }
 });
 
+app.patch('/admin/rooms/:roomId/pin', requireOfficial, async (req, res) => {
+  try {
+    const roomId = String(req.params.roomId || '').trim();
+    const isPinned = req.body?.pinned === true;
+    const update = { isPinned, pinnedAt: isPinned ? new Date() : null };
+    const videoFilter = getVideoRoomFilter(roomId);
+
+    let updatedRoom = videoFilter
+      ? await Room.findOneAndUpdate(videoFilter, { $set: update }, { new: true }).lean()
+      : null;
+
+    if (!updatedRoom && mongoose.Types.ObjectId.isValid(roomId)) {
+      updatedRoom = await AudioRoom.findByIdAndUpdate(roomId, { $set: update }, { new: true }).lean();
+    }
+
+    if (!updatedRoom) {
+      return res.status(404).json({ success: false, message: 'Room not found' });
+    }
+
+    const room = await resolveRoomForDeepLink(roomId);
+    return res.status(200).json({ success: true, ...room });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 const uploadAgencyVerificationImage = async (userId, image, label) => {
   if (!image?.base64) return '';
   const mimeType = image.type || 'image/jpeg';
@@ -10184,7 +10248,7 @@ const recordGiftHierarchyCommission = async ({ receiverId, sourceCoins, session 
     } else if (toplinerRole === 'agency') {
       const agency = await findApprovedRoleUserForCommission({ userId: toplinerId, role: 'agency', session });
       if (agency) {
-        commission.agencyId = agency._id;
+        commission.agits gencyId = agency._id;
         agencyTotalAfterGift = Number(agency.totalHostCoins || 0) + coins;
         const adminId = agency.agencyRegistration?.toplinerId || null;
         const admin = await findApprovedRoleUserForCommission({ userId: adminId, role: 'admin', session });

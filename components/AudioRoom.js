@@ -59,6 +59,8 @@ const audioRoomSchema = new mongoose.Schema({
   },
 
   isLive: { type: Boolean, default: true },
+  isPinned: { type: Boolean, default: false, index: true },
+  pinnedAt: { type: Date, default: null },
   hostAway: { type: Boolean, default: false },
   keepOpenUntilHostEnds: { type: Boolean, default: false },
   liveSessionId: { type: String, default: null, index: true },
