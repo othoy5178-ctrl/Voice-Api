@@ -10248,7 +10248,7 @@ const recordGiftHierarchyCommission = async ({ receiverId, sourceCoins, session 
     } else if (toplinerRole === 'agency') {
       const agency = await findApprovedRoleUserForCommission({ userId: toplinerId, role: 'agency', session });
       if (agency) {
-        commission.agits gencyId = agency._id;
+        commission.agencyId = agency._id;
         agencyTotalAfterGift = Number(agency.totalHostCoins || 0) + coins;
         const adminId = agency.agencyRegistration?.toplinerId || null;
         const admin = await findApprovedRoleUserForCommission({ userId: adminId, role: 'admin', session });
