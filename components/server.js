@@ -8874,6 +8874,76 @@ app.post('/room-themes/request', requireAppUser, async (req, res) => {
   }
 });
 
+const getOfficialLiveAudioFilter = () => ({
+  isLive: true,
+  $or: [{ keepOpenUntilHostEnds: true }, { lastHeartbeatAt: { $gte: getLiveRoomFreshCutoff() } }],
+});
+
+app.get('/admin/voice-rooms', requireOfficial, async (req, res) => {
+  try {
+    const rooms = await AudioRoom.find(getOfficialLiveAudioFilter())
+      .select('title hostId speakers liveSessionId lastHeartbeatAt')
+      .populate('hostId', 'name profilePic glixId')
+      .populate('speakers.userId', 'name profilePic glixId')
+      .sort({ lastHeartbeatAt: -1 }).lean();
+    return res.json({ success: true, rooms: rooms.map(room => ({
+      id: room._id,
+      title: room.title,
+      host: room.hostId,
+      liveSessionId: room.liveSessionId || null,
+      speakers: (room.speakers || []).filter(speaker => speaker.userId).map(speaker => ({
+        userId: speaker.userId._id,
+        name: speaker.userId.name || speaker.username || 'User',
+        avatar: speaker.userId.profilePic || speaker.avatar || '',
+        glixId: speaker.userId.glixId || '',
+        slotIndex: speaker.slotIndex,
+        numericUid: speaker.numericUid,
+        isMuted: !!speaker.isMuted,
+      })),
+    })) });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.post('/admin/voice-rooms/:roomId/mic-action', requireOfficial, async (req, res) => {
+  try {
+    const { roomId } = req.params;
+    const { action, userId, numericUid, liveSessionId } = req.body || {};
+    const slotIndex = Number(req.body?.slotIndex);
+    if (!mongoose.Types.ObjectId.isValid(roomId) || !mongoose.Types.ObjectId.isValid(userId) ||
+        !Number.isInteger(slotIndex) || slotIndex < 0 || !Number.isSafeInteger(numericUid) || numericUid <= 0 ||
+        !['mute', 'remove'].includes(action)) {
+      return res.status(400).json({ success: false, message: 'Invalid mic action.' });
+    }
+    const seat = { userId: new mongoose.Types.ObjectId(userId), slotIndex, numericUid };
+    const filter = { _id: roomId, ...getOfficialLiveAudioFilter(), hostId: { $ne: seat.userId }, liveSessionId: liveSessionId || null, speakers: { $elemMatch: seat } };
+    const update = action === 'mute'
+      ? { $set: { 'speakers.$.isMuted': true } }
+      : { $pull: { speakers: seat } };
+    const room = await AudioRoom.findOneAndUpdate(filter, update, { new: false }).lean();
+    if (!room) return res.status(409).json({ success: false, message: 'Room or seat changed, or the host seat cannot be managed. Refresh and try again.' });
+    const speaker = room.speakers.find(item => String(item.userId) === String(userId) && Number(item.slotIndex) === slotIndex && Number(item.numericUid) === numericUid);
+    if (action === 'remove') {
+      const controller = roomControllers[String(roomId)];
+      if (controller && String(controller.userId || '') === String(userId)) delete roomControllers[String(roomId)];
+      io.to(String(roomId)).emit('slot_state_changed', { slotIndex, user: { uid: null, userId: null, username: `${slotIndex + 1}`, avatar: null, frameUrl: null, isMuted: false } });
+    } else {
+      io.to(String(roomId)).emit('slot_state_changed', { slotIndex, user: { uid: numericUid, userId, username: speaker.username || 'User', avatar: speaker.avatar || null, frameUrl: speaker.frameUrl || null, isMuted: true } });
+    }
+    console.log('[OfficialVoiceMicAction]', JSON.stringify({ officialId: String(req.officialUser._id), roomId, liveSessionId: room.liveSessionId || null, action, userId, slotIndex, numericUid, at: new Date().toISOString() }));
+    try {
+      await emitRoomSlotsSnapshot(roomId);
+      if (action === 'remove') await syncAudioRoomPermissions(String(roomId));
+    } catch (error) {
+      console.error('[OfficialVoiceMicAction] Failed to refresh room state:', error);
+    }
+    return res.json({ success: true });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 app.get('/admin/rooms/resolve/:roomId', requireOfficial, async (req, res) => {
   try {
     await closeStaleLiveRooms();
