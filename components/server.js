@@ -9754,7 +9754,7 @@ app.get('/admin/users', requireOfficial, async (req, res) => {
 
     const [total, users] = await Promise.all([
       User.countDocuments(query),
-      User.find(query).select(officialUserProjection).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      User.find(query).select(`${officialUserProjection} entryVideoUrl`).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
     ]);
     return res.json({ success: true, users: users.map(serializeOfficialUser), page, pages: Math.max(1, Math.ceil(total / limit)), total });
   } catch (error) {
@@ -9867,6 +9867,47 @@ app.patch('/admin/users/:userId/equipped-frame', requireOfficial, async (req, re
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.patch('/admin/users/:userId/equipped-entry', requireOfficial, async (req, res) => {
+  const { userId } = req.params;
+  const entryItemId = String(req.body?.entryItemId || '').trim();
+  if (!mongoose.Types.ObjectId.isValid(userId) || (entryItemId && !mongoose.Types.ObjectId.isValid(entryItemId))) {
+    return res.status(400).json({ success: false, message: 'Invalid user or Store entry id' });
+  }
+  let session;
+  try {
+    session = await mongoose.startSession();
+    let user;
+    await session.withTransaction(async () => {
+      user = await User.findById(userId).session(session);
+      if (!user) { const error = new Error('User not found'); error.statusCode = 404; throw error; }
+      let entryItem = null;
+      let entryVideoUrl = '';
+      if (entryItemId) {
+        entryItem = await StoreItem.findOne({ _id: entryItemId, type: 'entryVideo', isActive: true }).session(session);
+        if (!entryItem) { const error = new Error('Active Store entry not found'); error.statusCode = 404; throw error; }
+        entryVideoUrl = getStoreEquipUpdate(entryItem)?.entryVideoUrl || '';
+        if (!entryVideoUrl) { const error = new Error('This Store entry has no usable video'); error.statusCode = 400; throw error; }
+      }
+      await UserStoreItem.updateMany({ userId, type: 'entryVideo' }, { $set: { isEquipped: false } }, { session });
+      if (entryItem) {
+        const existing = await UserStoreItem.findOne({ userId, itemKey: entryItem.itemKey }).session(session);
+        const now = new Date();
+        const expiresAt = existing && (!existing.expiresAt || existing.expiresAt > now) ? existing.expiresAt : getStoreExpiry(entryItem);
+        await UserStoreItem.findOneAndUpdate({ userId, itemKey: entryItem.itemKey }, {
+          $set: { userId, itemId: entryItem._id, itemKey: entryItem.itemKey, type: 'entryVideo', startedAt: existing?.startedAt || now, expiresAt, isEquipped: true },
+        }, { upsert: true, new: true, runValidators: true, session });
+      }
+      user.entryVideoUrl = entryVideoUrl;
+      await user.save({ session });
+    });
+    return res.json({ success: true, user: { _id: user._id, entryVideoUrl: user.entryVideoUrl || '' } });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+  } finally {
+    if (session) await session.endSession();
   }
 });
 
