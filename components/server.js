@@ -7652,7 +7652,7 @@ app.post('/rewards/claim', async (req, res) => {
   }
 });
 
-const PUBLIC_USER_FIELDS = 'name email profilePic glixId googleId createdAt lastLogin followersCount followingCount daimon chang sentGiftCoins frameUrl entryVideoUrl official isVip vipExpiresAt vipBadgeUrl vipItemKey settings blacklistedUsers gender birthday countryRegion voiceSignature signature albumPhotos role roles accountStatus hostStatus agencyStatus agencyCode coinSellerStatus adminAccessRequest';
+const PUBLIC_USER_FIELDS = 'name email profilePic glixId googleId createdAt lastLogin followersCount followingCount daimon chang sentGiftCoins frameUrl entryVideoUrl official officialBadge isVip vipExpiresAt vipBadgeUrl vipItemKey settings blacklistedUsers gender birthday countryRegion voiceSignature signature albumPhotos role roles accountStatus hostStatus agencyStatus agencyCode coinSellerStatus adminAccessRequest';
 
 const sanitizeUserSettings = (settings = {}) => {
   const allowedMessagesFrom = ['everyone', 'following', 'none'];
@@ -9824,7 +9824,7 @@ app.get('/admin/users', requireOfficial, async (req, res) => {
 
     const [total, users] = await Promise.all([
       User.countDocuments(query),
-      User.find(query).select(`${officialUserProjection} entryVideoUrl`).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      User.find(query).select(`${officialUserProjection} entryVideoUrl officialBadge`).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
     ]);
     return res.json({ success: true, users: users.map(serializeOfficialUser), page, pages: Math.max(1, Math.ceil(total / limit)), total });
   } catch (error) {
@@ -9855,6 +9855,31 @@ app.patch('/admin/users/:userId', requireOfficial, async (req, res) => {
     const user = await User.findByIdAndUpdate(req.params.userId, write, { new: true, runValidators: true }).select(officialUserProjection);
     if (!user) return res.status(404).json({ success: false, message: 'User not found' });
     return res.json({ success: true, user });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.patch('/admin/users/:userId/official-badge', requireOfficial, async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const itemId = String(req.body?.badgeItemId || '').trim();
+    const durationDays = Number(req.body?.durationDays);
+    if (!mongoose.Types.ObjectId.isValid(userId) || (itemId && (!mongoose.Types.ObjectId.isValid(itemId) || !Number.isInteger(durationDays) || durationDays < 1 || durationDays > 3650))) {
+      return res.status(400).json({ success: false, message: 'Invalid user, badge or duration.' });
+    }
+    let badge = null;
+    if (itemId) {
+      const item = await StoreItem.findOne({ _id: itemId, type: 'vip', isActive: true }).lean();
+      const imageUrl = item?.badgeUrl || item?.imageUrl || '';
+      if (!item || !/^https:\/\//i.test(imageUrl)) return res.status(400).json({ success: false, message: 'Active badge image not found.' });
+      const assignedAt = new Date();
+      badge = { itemKey: item.itemKey, imageUrl, assignedAt, expiresAt: new Date(assignedAt.getTime() + durationDays * 86400000) };
+    }
+    const user = await User.findByIdAndUpdate(userId, badge ? { $set: { officialBadge: badge } } : { $unset: { officialBadge: 1 } }, { new: true, runValidators: true }).select('officialBadge');
+    if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
+    console.log('[OfficialBadge]', JSON.stringify({ officialId: String(req.officialUser._id), userId, itemId: itemId || null, durationDays: itemId ? durationDays : null, at: new Date().toISOString() }));
+    return res.json({ success: true, officialBadge: user.officialBadge || null });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -12108,13 +12133,41 @@ app.patch('/admin/coin-seller/requests/:userId', requireOfficial, async (req, re
   }
 });
 
+const getCoinSellerSalesPeriods = (now = new Date()) => {
+  const pakistanOffsetMs = 5 * 60 * 60 * 1000;
+  const local = new Date(now.getTime() + pakistanOffsetMs);
+  const year = local.getUTCFullYear();
+  const month = local.getUTCMonth();
+  const date = local.getUTCDate();
+  const daysSinceMonday = (local.getUTCDay() + 6) % 7;
+  return {
+    weekStart: new Date(Date.UTC(year, month, date - daysSinceMonday) - pakistanOffsetMs),
+    monthStart: new Date(Date.UTC(year, month, 1) - pakistanOffsetMs),
+  };
+};
+
 app.get('/admin/coin-sellers', requireOfficial, async (req, res) => {
   try {
     const sellers = await User.find({ $or: [{ coinSellerStatus: { $in: ['approved', 'suspended'] } }, { role: 'coin_seller' }, { roles: 'coin_seller' }] })
       .select('name email glixId role roles coinSellerStatus coinSellerRegistration sellerBalance sellerTotalSold createdAt')
       .sort({ createdAt: -1 })
       .lean();
-    return res.json({ success: true, sellers });
+    const now = new Date();
+    const { weekStart, monthStart } = getCoinSellerSalesPeriods(now);
+    const totals = sellers.length ? await CoinSellerTransaction.aggregate([
+      { $match: { sellerId: { $in: sellers.map(seller => seller._id) }, status: 'completed', createdAt: { $gte: new Date(Math.min(weekStart.getTime(), monthStart.getTime())), $lte: now } } },
+      { $group: {
+        _id: '$sellerId',
+        soldThisWeek: { $sum: { $cond: [{ $gte: ['$createdAt', weekStart] }, '$coins', 0] } },
+        soldThisMonth: { $sum: { $cond: [{ $gte: ['$createdAt', monthStart] }, '$coins', 0] } },
+      } },
+    ]) : [];
+    const totalsBySeller = new Map(totals.map(total => [String(total._id), total]));
+    return res.json({ success: true, sellers: sellers.map(seller => ({
+      ...seller,
+      soldThisWeek: totalsBySeller.get(String(seller._id))?.soldThisWeek || 0,
+      soldThisMonth: totalsBySeller.get(String(seller._id))?.soldThisMonth || 0,
+    })) });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }

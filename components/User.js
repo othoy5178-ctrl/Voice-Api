@@ -74,6 +74,12 @@ const userSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  officialBadge: {
+    itemKey: { type: String, default: '' },
+    imageUrl: { type: String, default: '' },
+    expiresAt: { type: Date, default: null },
+    assignedAt: { type: Date, default: null },
+  },
   fcmTokens: [{
     token: { type: String, required: true },
     platform: { type: String, enum: ['android', 'ios', 'web', 'unknown'], default: 'unknown' },
