@@ -6926,7 +6926,7 @@ app.get('/live-rooms', async (req, res) => {
           { keepOpenUntilHostEnds: true },
           { lastHeartbeatAt: { $gte: freshCutoff } }
         ]
-      }).populate('hostId', 'name profilePic username glixId').sort({ createdAt: -1 }).lean(),
+      }).populate('hostId', 'name profilePic username glixId countryRegion').sort({ createdAt: -1 }).lean(),
       Room.find({
         isLive: true,
         lastHeartbeatAt: { $gte: freshCutoff }
@@ -6940,7 +6940,7 @@ app.get('/live-rooms', async (req, res) => {
     )];
 
     const videoHosts = videoHostIds.length
-      ? await User.find({ _id: { $in: videoHostIds } }).select('name profilePic username glixId').lean()
+      ? await User.find({ _id: { $in: videoHostIds } }).select('name profilePic username glixId countryRegion').lean()
       : [];
     const videoHostMap = new Map(videoHosts.map(user => [user._id.toString(), user]));
 
